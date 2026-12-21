@@ -1,0 +1,45 @@
+{
+  "index": "~/.cache/hpe-kb-mcp/hpe-docs.sqlite",
+  "embedding": {
+    "provider": "onnx",
+    "model_dir": "~/.cache/hpe-kb-mcp/models/multilingual-e5-small",
+    "max_tokens": 512
+  },
+  "sources": [
+    {
+      "name": "morpheus-docs-9.1",
+      "root": "/data/docs/morpheus/9.1.2",
+      "product": "morpheus-enterprise",
+      "release": "9.1.2",
+      "kind": "documentation",
+      "exclude": ["index.md"]
+    },
+    {
+      "name": "morpheus-docs-next",
+      "root": "/data/docs/morpheus/dev",
+      "product": "morpheus-enterprise",
+      "release": "9.2-dev",
+      "kind": "documentation",
+      "default": false
+    },
+    {
+      "name": "support-center",
+      "type": "hpesc",
+      "root": "/data/hpesc",
+      "product_map": {
+        "Morpheus Software": "morpheus",
+        "VME": "vm-essentials",
+        "HVM": "hvm",
+        "Zerto": "zerto",
+        "OpsRamp": "opsramp"
+      }
+    },
+    {
+      "name": "field-notes",
+      "root": "/data/notes",
+      "product": "notes",
+      "kind": "field-notes",
+      "include": ["**/*.md", "**/*.pdf", "**/*.docx"]
+    }
+  ]
+}

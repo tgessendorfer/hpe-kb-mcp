@@ -41,6 +41,9 @@ web search finds the `docId`, and this server reads the document.
 | `search_hpe_kb(query)` | Keyword search. Requires `HPE_SESSION_COOKIE`; without it returns `authentication_required` and tells the model to find the `docId` with one narrow web search on support.hpe.com, without web-fetching HPE pages. |
 | `find_hpe_document(query, product=None, kind=None)` | Finds HPE documents by title in a **local catalog** you point `HPE_KB_CATALOG` at, without a login or web search. Returns `doc_id`, title, kind, products, date and link, newest first. Without a catalog it answers `no_catalog`. |
 | `get_latest_morpheus_release(product)` | Newest release this server knows about, with version, month and link. `product`: `morpheus-enterprise`, `morpheus-advanced`, `morpheus-vm-essentials`. |
+| `search_docs(query, product=None, release=None, kind=None, limit=8)` | Searches a **local document library** (see below) by meaning and by keyword. Returns passages with document name, section, release, `doc_id`, link and a snippet. |
+| `read_doc_passage(chunk_id, neighbours=1)` | Reads a passage found by `search_docs` with the text around it, and links to the passages before and after. |
+| `list_doc_library()` | What the library holds: sources, products, releases, kinds, last build, search mode. |
 
 ### About `find_hpe_document`
 
@@ -87,6 +90,62 @@ Document ids are not sequential and the prefix changes between releases
 (`sd…`, then `dp…` for 9.0.2, then `sd…` again for 9.1.0), so a new release
 means a new entry — nothing here guesses a URL pattern. The tool says so in its own output, and the agent can always find a
 newer document id with one narrow web search and read it with `get_hpe_document`.
+
+## Local document library
+
+The live tools read one document at a time and need its `docId` first. If you
+already keep documentation on disk - product manuals, release notes, KB
+articles saved as Markdown, an API reference, your own field notes, PDFs and
+Word files - index it once and let the agent **search all of it**, offline and
+without a login.
+
+```bash
+# 1. Describe your folders (see the example; paths are yours, keep the file private)
+cp examples/library.example.json ~/hpe-docs.json && $EDITOR ~/hpe-docs.json
+
+# 2. Build the index: new and changed files only on later runs
+python -m hpe_kb_mcp.docindex --config ~/hpe-docs.json build
+
+# 3. Optional, for search by meaning: embed the passages (resumable)
+pip install -e '.[vector]'
+python -m hpe_kb_mcp.docindex --config ~/hpe-docs.json embed
+
+# Try it
+python -m hpe_kb_mcp.docindex --config ~/hpe-docs.json search "VLAN trunk on HVM" --product morpheus
+```
+
+Then start the server with `HPE_DOCS_INDEX=<index file>` and, for search by
+meaning, `HPE_DOCS_CONFIG=<the same configuration>` (the server reads only its
+`embedding` block, to embed questions with the passages' model).
+
+**Sources.** Each source is a folder and the metadata its documents share:
+`product`, `release`, `kind`, `include`/`exclude` globs. Front matter in a
+Markdown file (`title`, `docId`, `document`, `release`, `url`, `published`)
+overrides the defaults per file. `"type": "hpesc"` reads a folder of HPE
+Support Center documents described by an `index.json`, topic by topic.
+`"default": false` keeps a source (documentation of a release in development,
+an old release) out of searches unless the search names its release or product.
+
+**Search.** Every question runs as a keyword search (SQLite FTS5, BM25;
+passages holding every word first) and, with embeddings, as a vector search;
+the two rankings are merged by reciprocal rank fusion. Several releases of one
+document are folded into one hit: the release the question names, otherwise the
+newest. At most two passages per document.
+
+**Embeddings.** `"provider": "onnx"` runs a sentence-embedding model in-process
+(no service, no cost). `intfloat/multilingual-e5-small` (ONNX export, about
+130 MB, 384 dimensions) handles English and German questions against English
+documents. `"provider": "openai"` uses any OpenAI-compatible `/embeddings`
+endpoint (Ollama, LiteLLM); the key comes from the environment variable named
+in `api_key_env`, never from the file. Changing the model re-embeds everything.
+
+**Size and speed** (measured on an 8-thread laptop CPU, 2026-12): about 7,600
+files became 73,000 passages and a 160 MB index in 70 seconds; embedding runs
+at roughly 10 passages a second. A search takes well under a second.
+
+**Copyright.** The index holds the documents' text. Keep it, and a
+configuration that points at private folders, out of public repositories and
+off public servers.
 
 ## Install and run
 

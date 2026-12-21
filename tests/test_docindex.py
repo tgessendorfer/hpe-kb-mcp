@@ -1,0 +1,312 @@
+# Copyright 2026 Thomas Gessendorfer.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Offline tests for the local document library.
+
+Every document here is invented. The fixtures only mimic the *shape* of the
+archives the library reads (front matter, heading trees, an HPESC-style
+index.json), never their content.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from hpe_kb_mcp import docindex
+from hpe_kb_mcp.docindex import (Library, LibraryConfig, Source, build_index, connect,
+                                 embed_missing, fts_query, parse_frontmatter, split_markdown)
+
+
+class FakeEmbedder:
+    """Bag-of-words vectors: texts that share words point the same way."""
+
+    name = "fake:bag-of-words"
+    dim = 64
+
+    def embed(self, texts, kind="passage"):
+        out = []
+        for text in texts:
+            vec = [0.0] * self.dim
+            for word in text.lower().split():
+                word = word.strip(".,:;!?()[]`*#>")
+                if word:
+                    vec[int(hashlib.md5(word.encode()).hexdigest(), 16) % self.dim] += 1.0
+            norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+            out.append([x / norm for x in vec])
+        return out
+
+
+MANUAL = """---
+title: "Widget Pools"
+docId: "zz00000001en_us"
+release: "4.2.0"
+document: "Example Product 4.2 Documentation"
+url: "https://docs.example.com/widgets"
+published: "December 2026"
+---
+
+# Widget Pools
+
+A widget pool groups widgets so they can be scaled together.
+
+## Creating a pool
+
+Open Settings, choose Pools and press Add. Give the pool a name and a size.
+
+```
+# this heading-like line sits inside a code block
+example-cli pool create --name blue
+```
+
+## Deleting a pool
+
+Pools can only be removed when empty. The flag example.pool.forceDelete overrides that.
+"""
+
+NOTES = """# Field notes
+
+## Gearbox tuning
+
+Lowering the gearbox ratio makes the conveyor faster but louder.
+"""
+
+
+def write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+class FrontmatterAndChunking(unittest.TestCase):
+    def test_frontmatter_is_split_and_unquoted(self):
+        meta, body = parse_frontmatter(MANUAL)
+        self.assertEqual(meta["docId"], "zz00000001en_us")
+        self.assertEqual(meta["release"], "4.2.0")
+        self.assertTrue(body.lstrip().startswith("# Widget Pools"))
+
+    def test_no_frontmatter(self):
+        meta, body = parse_frontmatter(NOTES)
+        self.assertEqual(meta, {})
+        self.assertEqual(body, NOTES)
+
+    def test_sections_follow_headings_but_not_code(self):
+        _, body = parse_frontmatter(MANUAL)
+        chunks = split_markdown(body, minimum=0)
+        sections = [s for s, _ in chunks]
+        self.assertIn("Widget Pools > Creating a pool", sections)
+        self.assertIn("Widget Pools > Deleting a pool", sections)
+        self.assertFalse(any("heading-like" in s for s in sections))
+        create = dict(chunks)["Widget Pools > Creating a pool"]
+        self.assertIn("example-cli pool create", create)
+
+    def test_long_section_is_split_and_short_one_folded(self):
+        long = "# Big\n\n" + "\n\n".join(f"Paragraph {i} " + "word " * 60 for i in range(20))
+        chunks = split_markdown(long, target=600, maximum=900)
+        self.assertGreater(len(chunks), 3)
+        self.assertTrue(all(len(t) <= 900 for _, t in chunks))
+        tiny = "# A\n\n" + "text " * 100 + "\n\n## B\n\nshort"
+        folded = split_markdown(tiny)
+        self.assertEqual(len(folded), 1)
+        self.assertIn("short", folded[0][1])
+
+    def test_fts_query_drops_stopwords_and_quotes_terms(self):
+        self.assertEqual(fts_query("How do I set example.pool.forceDelete?"),
+                         '"set" OR "example.pool.forceDelete"')
+        self.assertIsNone(fts_query("what is the"))
+
+
+class LibraryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.docs = self.root / "docs"
+        write(self.docs / "pools.md", MANUAL)
+        write(self.docs / "index.md", "# Contents\n\n- pools\n")
+        write(self.root / "notes" / "gearbox.md", NOTES)
+        write(self.root / "dev" / "next.md", "# Next release\n\n## Widget pools\n\nPools gain autoscaling.\n")
+        self.sources = [
+            Source(name="manual", root=self.docs, product="example-product", kind="documentation",
+                   exclude=["index.md"]),
+            Source(name="notes", root=self.root / "notes", product="example-notes", kind="field-notes"),
+            Source(name="dev", root=self.root / "dev", product="example-product", release="5.0-dev",
+                   default=False),
+        ]
+        self.index = self.root / "index.sqlite"
+        self.con = connect(self.index)
+        self.stats = build_index(self.con, self.sources)
+
+    def tearDown(self):
+        self.con.close()
+        self.tmp.cleanup()
+
+    def test_build_counts_and_excludes(self):
+        self.assertEqual(self.stats.added, 3)
+        paths = [r[0] for r in self.con.execute("SELECT path FROM docs")]
+        self.assertFalse(any(p.endswith("index.md") for p in paths))
+
+    def test_frontmatter_metadata_wins_over_source(self):
+        row = self.con.execute("SELECT * FROM docs WHERE path LIKE '%pools.md'").fetchone()
+        self.assertEqual(row["doc_id"], "zz00000001en_us")
+        self.assertEqual(row["release"], "4.2.0")
+        self.assertEqual(row["document"], "Example Product 4.2 Documentation")
+        self.assertEqual(row["product"], "example-product")
+
+    def test_rebuild_skips_unchanged_and_drops_removed(self):
+        again = build_index(self.con, self.sources)
+        self.assertEqual((again.added, again.unchanged), (0, 3))
+        (self.root / "notes" / "gearbox.md").unlink()
+        after = build_index(self.con, self.sources)
+        self.assertEqual(after.removed, 1)
+        lib = Library(self.index)
+        self.assertEqual(lib.search("gearbox ratio")["results"], [])
+
+    def test_changed_file_is_reindexed(self):
+        path = self.root / "notes" / "gearbox.md"
+        write(path, NOTES + "\n## Belt\n\nThe belt is checked weekly.\n")
+        os.utime(path, (time.time() + 5, time.time() + 5))
+        stats = build_index(self.con, self.sources)
+        self.assertEqual(stats.added, 1)
+        hits = Library(self.index).search("belt checked weekly")["results"]
+        self.assertTrue(hits)
+
+    def test_keyword_search_finds_exact_setting(self):
+        result = Library(self.index).search("example.pool.forceDelete")
+        self.assertEqual(result["mode"], "keyword")
+        top = result["results"][0]
+        # Short sections are folded into the passage before them.
+        self.assertTrue(top["section"].startswith("Widget Pools"))
+        self.assertEqual(top["doc_id"], "zz00000001en_us")
+        self.assertEqual(top["url"], "https://docs.example.com/widgets")
+        self.assertIn("forceDelete", top["snippet"])
+
+    def test_filters_and_default_sources(self):
+        lib = Library(self.index)
+        everywhere = lib.search("widget pools autoscaling")["results"]
+        self.assertFalse(any(h["release"] == "5.0-dev" for h in everywhere))
+        dev = lib.search("widget pools autoscaling", release="5.0")["results"]
+        self.assertTrue(dev and all(h["release"] == "5.0-dev" for h in dev))
+        notes = lib.search("gearbox", product="notes")["results"]
+        self.assertTrue(notes and all(h["product"] == "example-notes" for h in notes))
+        self.assertEqual(lib.search("gearbox", kind="documentation")["results"], [])
+
+    def test_read_returns_neighbours_and_links(self):
+        lib = Library(self.index)
+        hit = lib.search("example.pool.forceDelete")["results"][0]
+        page = lib.read(hit["chunk_id"], neighbours=1)
+        self.assertIn("forceDelete", page["text"])
+        self.assertEqual(page["doc_id"], "zz00000001en_us")
+        self.assertIsNotNone(page["previous_chunk_id"] or page["next_chunk_id"] or page["passages"])
+        self.assertEqual(lib.read(999999)["error"], "not_found")
+
+    def test_hybrid_search_with_vectors(self):
+        embedder = FakeEmbedder()
+        done = embed_missing(self.con, embedder)
+        total = self.con.execute("SELECT count(*) FROM chunks").fetchone()[0]
+        self.assertEqual(done, total)
+        self.assertEqual(embed_missing(self.con, embedder), 0)       # nothing left
+        lib = Library(self.index, embedder=embedder)
+        result = lib.search("conveyor faster louder")
+        self.assertEqual(result["mode"], "hybrid")
+        self.assertEqual(result["results"][0]["product"], "example-notes")
+        self.assertIn("meaning", result["results"][0]["matched"])
+        # Default-off sources stay out of vector results too.
+        self.assertFalse(any(h["release"] == "5.0-dev" for h in lib.search("autoscaling")["results"]))
+
+    def test_new_model_reembeds_everything(self):
+        embed_missing(self.con, FakeEmbedder())
+        other = FakeEmbedder()
+        other.name = "fake:other"
+        total = self.con.execute("SELECT count(*) FROM chunks").fetchone()[0]
+        self.assertEqual(embed_missing(self.con, other), total)
+
+    def test_sources_summary(self):
+        summary = Library(self.index).sources()
+        names = {s["source"] for s in summary["sources"]}
+        self.assertEqual(names, {"manual", "notes", "dev"})
+        dev = next(s for s in summary["sources"] if s["source"] == "dev")
+        self.assertFalse(dev["searched_by_default"])
+        self.assertEqual(summary["search_mode"], "keyword")
+
+    def test_source_removed_from_config_is_dropped(self):
+        stats = build_index(self.con, self.sources[:2])
+        self.assertEqual(stats.removed, 1)
+
+
+class HpescSource(unittest.TestCase):
+    def test_reads_topics_and_single_files_from_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root / "Gadgets" / "zz1_manual" / "tree" / "index.md", "# Manual\n")
+            write(root / "Gadgets" / "zz1_manual" / "tree" / "01-intro.md",
+                  '---\ntitle: "Intro"\nurl: "https://support.example.com/zz1#intro"\n---\n# Intro\n\nGadgets hum.\n')
+            write(root / "Gadgets" / "zz1_manual" / "zz1.md", "# whole document, not read\n")
+            write(root / "Gadgets" / "zz2_notice" / "zz2.md", "# Notice\n\nGadget firmware 3.1.4 recalled.\n")
+            index = {"documents": [
+                {"collection": "Gadgets", "docId": "zz1", "title": "Gadget Manual v3.1",
+                 "doc_type": "User Guide", "date": "2026-12-01", "url": "https://support.example.com/zz1",
+                 "single_md": "Gadgets/zz1_manual/zz1.md", "tree_index": "Gadgets/zz1_manual/tree/index.md"},
+                {"collection": "Gadgets", "docId": "zz2", "title": "Customer Notice: firmware",
+                 "doc_type": "Customer Notice", "date": "2026-11-01", "url": "https://support.example.com/zz2",
+                 "single_md": "Gadgets/zz2_notice/zz2.md", "tree_index": ""},
+                {"collection": "Gadgets", "docId": "zz3", "title": "Gone", "missing": True},
+            ]}
+            write(root / "index.json", json.dumps(index))
+            source = Source(name="hpesc", root=root, type="hpesc", product_map={"Gadgets": "gadget"})
+            con = connect(root / "i.sqlite")
+            stats = build_index(con, [source])
+            self.assertEqual(stats.added, 2)
+            rows = {r["doc_id"]: r for r in con.execute("SELECT * FROM docs")}
+            self.assertEqual(rows["zz1"]["product"], "gadget")
+            self.assertEqual(rows["zz1"]["kind"], "user-guide")
+            self.assertEqual(rows["zz1"]["release"], "3.1")
+            self.assertEqual(rows["zz1"]["document"], "Gadget Manual v3.1")
+            self.assertEqual(rows["zz1"]["url"], "https://support.example.com/zz1#intro")
+            self.assertEqual(rows["zz2"]["kind"], "customer-notice")
+            con.close()
+
+
+class ConfigTests(unittest.TestCase):
+    def test_load_and_validate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            path.write_text(json.dumps({"index": "~/x.sqlite", "sources": [
+                {"name": "a", "root": "~/a", "product": "p", "default": False}]}))
+            cfg = LibraryConfig.load(path)
+            self.assertEqual(cfg.sources[0].root, Path(os.path.expanduser("~/a")))
+            self.assertFalse(cfg.sources[0].default)
+            self.assertEqual(cfg.index, Path(os.path.expanduser("~/x.sqlite")))
+            path.write_text(json.dumps({"sources": [{"name": "a", "root": "/a", "colour": "red"}]}))
+            with self.assertRaises(ValueError):
+                LibraryConfig.load(path)
+            path.write_text(json.dumps({"sources": [{"name": "a", "root": "/a"}, {"name": "a", "root": "/b"}]}))
+            with self.assertRaises(ValueError):
+                LibraryConfig.load(path)
+
+
+class PureVectorFallback(unittest.TestCase):
+    """The vector table works without numpy too (small libraries, CI)."""
+
+    def test_pack_roundtrip(self):
+        vec = [0.5, -0.25, 0.125]
+        self.assertEqual(docindex.unpack_vector(docindex.pack_vector(vec)), vec)
+
+
+if __name__ == "__main__":
+    unittest.main()

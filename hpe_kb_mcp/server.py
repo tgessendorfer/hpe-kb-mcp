@@ -31,6 +31,7 @@ from mcp.types import ToolAnnotations
 from . import __version__
 from .catalog import KINDS, PRODUCTS, find_documents, load_catalog
 from .client import AuthenticationRequired, HpeKbClient, HpeKbError, normalise_doc_id
+from .library import library, library_status
 from .releases import latest_release
 
 # Every tool here only reads. Morpheus agents in read-only mode refuse to execute
@@ -43,7 +44,14 @@ mcp = MCPServer(
     name="hpe-kb",
     version=__version__,
     instructions=(
-        "Reads documents from the HPE Support Center knowledgebase.\n\n"
+        "Reads documents from the HPE Support Center knowledgebase and, when a "
+        "local document library is configured, searches it.\n\n"
+        "For any question about how an HPE product works - HPE Morpheus Software "
+        "(Enterprise, VM Essentials, HVM, Central), its REST API and CLI, Zerto, "
+        "OpsRamp, CloudOps, SDN - start with search_docs: it searches product "
+        "documentation, release notes, KB articles, API references and field notes "
+        "by meaning and by keyword, in any language. Read more around a hit with "
+        "read_doc_passage. Cite the document name, then its doc_id and url.\n\n"
         "Use these tools instead of fetching support.hpe.com URLs directly: the "
         "docDisplay viewer is JavaScript-rendered, so a plain web fetch of one of "
         "those URLs returns an empty page with no document text.\n\n"
@@ -252,6 +260,81 @@ def get_latest_morpheus_release(product: str = "morpheus-enterprise") -> dict:
     }
 
 
+# --------------------------------------------------------------------------
+# Local document library (HPE_DOCS_INDEX)
+# --------------------------------------------------------------------------
+
+@mcp.tool(annotations=READ_ONLY)
+def search_docs(
+    query: str,
+    product: str | None = None,
+    release: str | None = None,
+    kind: str | None = None,
+    limit: int = 8,
+) -> dict:
+    """Search the local HPE documentation library by meaning and by keyword.
+
+    Use this first for questions about HPE Morpheus Software (Enterprise,
+    VM Essentials, HVM, Morpheus Central), the Morpheus REST API and CLI,
+    Zerto, OpsRamp, CloudOps, SDN and integrations: how a feature works, which
+    setting or endpoint to use, what changed in a release, known issues and
+    fixes. Ask in plain words, in English or German; exact terms such as a
+    setting name, an error message or an API path work too.
+
+    Filters are optional and match loosely: `product` (e.g. morpheus,
+    morpheus-api, vm-essentials, hvm, zerto, opsramp, morpheus-central, sdn),
+    `release` (a prefix: "9.1" matches 9.1.0 and 9.1.2), `kind` (e.g.
+    documentation, release-notes, api-reference, field-notes, advisory).
+    Without `release`, documentation for releases still in development and
+    older releases is left out; name the release to include it.
+
+    Each result has a snippet and a `chunk_id`; read the full passage and the
+    text around it with read_doc_passage. Call list_doc_library to see what
+    the library holds. Cite the `document` name first, then `doc_id` and `url`.
+    """
+    lib = library()
+    if lib is None:
+        return library_status()
+    try:
+        return lib.search(query, product=product, release=release, kind=kind, limit=limit)
+    except Exception as exc:                      # noqa: BLE001 - errors are data for the model
+        return {"error": "unavailable", "detail": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool(annotations=READ_ONLY)
+def read_doc_passage(chunk_id: int, neighbours: int = 1, max_chars: int = 16000) -> dict:
+    """Read a passage found by search_docs, with the passages around it.
+
+    `neighbours` passages before and after are included (0-10, default 1);
+    follow `previous_chunk_id` / `next_chunk_id` to keep reading the same
+    document. The answer names the document, release, doc_id and url to cite.
+    """
+    lib = library()
+    if lib is None:
+        return library_status()
+    try:
+        return lib.read(chunk_id, neighbours=neighbours, max_chars=max_chars)
+    except Exception as exc:                      # noqa: BLE001
+        return {"error": "unavailable", "detail": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool(annotations=READ_ONLY)
+def list_doc_library() -> dict:
+    """List what the local documentation library holds.
+
+    Products, releases, kinds of document and how many documents each source
+    has, when the library was last built, and whether search by meaning is
+    available. Use it to pick `product` and `release` filters for search_docs.
+    """
+    lib = library()
+    if lib is None:
+        return library_status()
+    try:
+        return lib.sources()
+    except Exception as exc:                      # noqa: BLE001
+        return {"error": "unavailable", "detail": f"{type(exc).__name__}: {exc}"}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="HPE knowledgebase MCP server")
     parser.add_argument("--transport", choices=["streamable-http", "sse", "stdio"],
@@ -269,6 +352,10 @@ def main() -> None:
                              "header (repeatable, e.g. kb.example.com:8081). Off by "
                              "default, which accepts any Host.")
     args = parser.parse_args()
+
+    # Load the library and its embedding model now, so the first question does
+    # not pay for it.
+    library()
 
     if args.transport == "stdio":
         mcp.run(transport="stdio")

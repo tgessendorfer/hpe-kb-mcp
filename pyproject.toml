@@ -5,6 +5,11 @@ description = "MCP server that reads HPE Support Center documents, for HPE Morph
 requires-python = ">=3.10"
 dependencies = ["mcp>=2.0,<3"]
 
+[project.optional-dependencies]
+# Search by meaning in the local document library: runs an ONNX embedding
+# model in-process. Without it the library searches by keyword only.
+vector = ["numpy", "onnxruntime", "tokenizers"]
+
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
