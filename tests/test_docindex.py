@@ -244,6 +244,38 @@ class LibraryTests(unittest.TestCase):
         self.assertFalse(dev["searched_by_default"])
         self.assertEqual(summary["search_mode"], "keyword")
 
+    def test_config_change_updates_metadata_without_reembedding(self):
+        embed_missing(self.con, FakeEmbedder())
+        vectors = self.con.execute("SELECT count(*) FROM vectors").fetchone()[0]
+        self.sources[1].product = "renamed-notes"
+        self.sources[1].default = False
+        stats = build_index(self.con, self.sources)
+        self.assertEqual((stats.added, stats.updated), (0, 1))
+        row = self.con.execute("SELECT * FROM docs WHERE source = 'notes'").fetchone()
+        self.assertEqual((row["product"], row["searched_by_default"]), ("renamed-notes", 0))
+        self.assertEqual(self.con.execute("SELECT count(*) FROM vectors").fetchone()[0], vectors)
+
+    def test_file_in_two_sources_belongs_to_the_first(self):
+        overlapping = self.sources + [Source(name="again", root=self.root / "notes", product="dup")]
+        build_index(self.con, overlapping)
+        stats = build_index(self.con, overlapping)
+        self.assertEqual(stats.added, 0)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM docs WHERE source = 'again'").fetchone()[0], 0)
+
+    def test_exact_product_opens_a_source_kept_out_by_default(self):
+        lib = Library(self.index)
+        self.assertEqual(lib.search("autoscaling", product="example")["results"], [])
+        self.assertEqual(lib.search("autoscaling", product="example-product")["results"][0]["release"], "5.0-dev")
+
+    def test_other_embedding_model_falls_back_to_keywords(self):
+        embed_missing(self.con, FakeEmbedder())
+        other = FakeEmbedder()
+        other.name = "fake:other"
+        result = Library(self.index, embedder=other).search("gearbox ratio")
+        self.assertEqual(result["mode"], "keyword")
+        self.assertIn("search by meaning is off", result["note"])
+        self.assertTrue(result["results"])
+
     def test_source_removed_from_config_is_dropped(self):
         stats = build_index(self.con, self.sources[:2])
         self.assertEqual(stats.removed, 1)
@@ -298,6 +330,21 @@ class ConfigTests(unittest.TestCase):
             path.write_text(json.dumps({"sources": [{"name": "a", "root": "/a"}, {"name": "a", "root": "/b"}]}))
             with self.assertRaises(ValueError):
                 LibraryConfig.load(path)
+
+
+class Versions(unittest.TestCase):
+    def test_release_matches_whole_parts(self):
+        self.assertTrue(docindex.release_matches("9.1.2", "9.1"))
+        self.assertTrue(docindex.release_matches("9.2-dev", "9.2"))
+        self.assertFalse(docindex.release_matches("8.0.10", "8.0.1"))
+        self.assertFalse(docindex.release_matches(None, "9.1"))
+
+    def test_release_from_title(self):
+        self.assertEqual(docindex.release_from_title("Gadget Guide v10.0_U1"), "10.0")
+        self.assertEqual(docindex.release_from_title("Gadget Enterprisev9.1.2 Release Notes"), "9.1.2")
+        self.assertEqual(docindex.release_from_title("Gadget 4.2.1 notes"), "4.2.1")
+        self.assertIsNone(docindex.release_from_title("Install on Ubuntu 24.04"))
+        self.assertIsNone(docindex.release_from_title("Address 192.168.0.1"))
 
 
 class PureVectorFallback(unittest.TestCase):

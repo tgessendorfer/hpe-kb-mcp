@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -74,6 +75,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -88,7 +90,7 @@ CREATE TABLE IF NOT EXISTS docs(
     path TEXT PRIMARY KEY, source TEXT NOT NULL, mtime REAL, size INTEGER,
     doc_id TEXT, document TEXT, title TEXT, url TEXT,
     product TEXT, release TEXT, kind TEXT, date TEXT,
-    searched_by_default INTEGER NOT NULL DEFAULT 1);
+    searched_by_default INTEGER NOT NULL DEFAULT 1, meta_hash TEXT);
 CREATE INDEX IF NOT EXISTS docs_source ON docs(source);
 CREATE TABLE IF NOT EXISTS chunks(
     id INTEGER PRIMARY KEY, doc_path TEXT NOT NULL, ord INTEGER NOT NULL,
@@ -113,7 +115,10 @@ können muss soll mein meine unser nicht kein keine gibt geht welche welcher
 
 HEADING = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 FRONTMATTER = re.compile(r"\A---\s*\n(.*?)\n---\s*\n", re.S)
-VERSION_IN_TITLE = re.compile(r"(?<![\d.])v?(\d{1,2}\.\d{1,2}(?:\.\d{1,3})?)(?![\d.]*\d)", re.I)
+# A release in a document title: "v9.1.2", "v10.0_U1" or a bare three-part "9.1.2". A bare
+# "24.04" is more often an operating system than a product release, so it does not count.
+VERSION_IN_TITLE = re.compile(
+    r"(?<![\d.])(?:v(\d{1,2}\.\d{1,2}(?:\.\d{1,3})?)|(\d{1,2}\.\d{1,2}\.\d{1,3}))(?![\d.]*\d)", re.I)
 VERSION_ANYWHERE = re.compile(r"(?<![\d.])\d{1,2}\.\d{1,2}(?:\.\d{1,3})?(?![\d.]*\d)")
 
 
@@ -328,8 +333,7 @@ def iter_source_files(source: Source) -> Iterator[DocFile]:
             meta["doc_id"] = doc.get("docId")
             meta["document"] = doc.get("title")
             meta["url"] = doc.get("url")
-            m = VERSION_IN_TITLE.search(doc.get("title") or "")
-            meta["release"] = m.group(1) if m else source.release
+            meta["release"] = release_from_title(doc.get("title")) or source.release
             files: list[Path] = []
             if doc.get("tree_index"):
                 tree = (source.root / doc["tree_index"]).parent
@@ -362,6 +366,11 @@ def normalise_date(value: str | None) -> str | None:
     return value
 
 
+def release_from_title(title: str | None) -> str | None:
+    m = VERSION_IN_TITLE.search(title or "")
+    return (m.group(1) or m.group(2)) if m else None
+
+
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
@@ -372,12 +381,14 @@ def _slug(text: str) -> str:
 
 def connect(path: str | os.PathLike, *, readonly: bool = False) -> sqlite3.Connection:
     if readonly:
-        uri = f"file:{Path(path).resolve()}?mode=ro"
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
         con = sqlite3.connect(uri, uri=True, check_same_thread=False)
     else:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         con = sqlite3.connect(str(path), check_same_thread=False, timeout=300)
         con.executescript(SCHEMA)
+        if "meta_hash" not in {r[1] for r in con.execute("PRAGMA table_info(docs)")}:
+            con.execute("ALTER TABLE docs ADD COLUMN meta_hash TEXT")
         con.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)", (SCHEMA_VERSION,))
         con.commit()
     con.row_factory = sqlite3.Row
@@ -397,6 +408,7 @@ def _delete_doc(con: sqlite3.Connection, path: str) -> None:
 @dataclass
 class BuildStats:
     added: int = 0
+    updated: int = 0
     unchanged: int = 0
     removed: int = 0
     skipped: int = 0
@@ -406,20 +418,48 @@ class BuildStats:
         return self.__dict__.copy()
 
 
+def _doc_meta(source: Source, doc: DocFile, front: dict, fallback_title: str) -> tuple[dict, str]:
+    """A document's metadata: the source's and its index entry's, overridden by front matter."""
+    meta = dict(doc.meta)
+    for ours, theirs in (("doc_id", "docId"), ("document", "document"), ("url", "url"),
+                         ("release", "release"), ("date", "published")):
+        if front.get(theirs) and not (ours == "release" and source.type == "markdown" and source.release):
+            meta[ours] = front[theirs]
+    title = front.get("title") or fallback_title
+    meta["document"] = meta.get("document") or title
+    return meta, title
+
+
+def _meta_hash(source: Source, doc: DocFile) -> str:
+    """Changes when the configuration or an index entry gives a file other metadata."""
+    raw = json.dumps([doc.meta, source.default, source.type], sort_keys=True, default=str)
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
 def build_index(con: sqlite3.Connection, sources: list[Source], *,
                 only: set[str] | None = None, log=None) -> BuildStats:
-    """Bring the index up to date with the sources. Unchanged files are kept."""
+    """Bring the index up to date with the sources.
+
+    Unchanged files keep their passages and vectors. A file whose metadata
+    changed (a source's product, release, kind or ``default``, an index entry's
+    title or date) is updated in place, without re-reading or re-embedding it.
+    A file found by two sources belongs to the first.
+    """
     stats = BuildStats()
+    claimed: set[str] = set()
     for source in sources:
         if only and source.name not in only:
             continue
         seen: set[str] = set()
-        known = {r["path"]: (r["mtime"], r["size"]) for r in
-                 con.execute("SELECT path, mtime, size FROM docs WHERE source = ?", (source.name,))}
+        known = {r["path"]: (r["mtime"], r["size"], r["meta_hash"], r["title"]) for r in con.execute(
+            "SELECT path, mtime, size, meta_hash, title FROM docs WHERE source = ?", (source.name,))}
         pending = 0
         for doc in iter_source_files(source):
             key = str(doc.path)
             if key in seen:
+                continue
+            if key in claimed:
+                stats.skipped += 1
                 continue
             seen.add(key)
             try:
@@ -427,29 +467,41 @@ def build_index(con: sqlite3.Connection, sources: list[Source], *,
             except OSError:
                 stats.skipped += 1
                 continue
-            if known.get(key) == (st.st_mtime, st.st_size):
-                stats.unchanged += 1
+            mhash = _meta_hash(source, doc)
+            old = known.get(key)
+            if old and (old[0], old[1]) == (st.st_mtime, st.st_size):
+                if old[2] == mhash:
+                    stats.unchanged += 1
+                    continue
+                front = {}
+                if doc.path.suffix.lower() in (".md", ".markdown"):
+                    front, _ = parse_frontmatter(read_text(doc.path) or "")
+                meta, _ = _doc_meta(source, doc, front, old[3] or doc.path.stem)
+                con.execute(
+                    "UPDATE docs SET doc_id=?, document=?, url=?, product=?, release=?, kind=?, date=?,"
+                    " searched_by_default=?, meta_hash=? WHERE path=?",
+                    (meta.get("doc_id"), meta["document"], meta.get("url"), meta.get("product"),
+                     meta.get("release"), meta.get("kind"), normalise_date(meta.get("date")),
+                     1 if source.default else 0, mhash, key))
+                stats.updated += 1
                 continue
             text = read_text(doc.path)
             if not text or not text.strip():
+                if old:                                # stale text must not stay searchable
+                    _delete_doc(con, key)
+                    stats.removed += 1
                 stats.skipped += 1
                 continue
             front, body = parse_frontmatter(text)
-            meta = dict(doc.meta)
-            for ours, theirs in (("doc_id", "docId"), ("document", "document"), ("url", "url"),
-                                 ("release", "release"), ("date", "published")):
-                if front.get(theirs) and not (ours == "release" and source.type == "markdown" and source.release):
-                    meta[ours] = front[theirs]
-            title = front.get("title") or _first_heading(body) or doc.path.stem
-            meta.setdefault("document", None)
-            meta["document"] = meta.get("document") or title
+            meta, title = _doc_meta(source, doc, front, _first_heading(body) or doc.path.stem)
             _delete_doc(con, key)
             con.execute(
                 "INSERT INTO docs(path, source, mtime, size, doc_id, document, title, url, product,"
-                " release, kind, date, searched_by_default) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " release, kind, date, searched_by_default, meta_hash)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (key, source.name, st.st_mtime, st.st_size, meta.get("doc_id"), meta["document"],
                  title, meta.get("url"), meta.get("product"), meta.get("release"),
-                 meta.get("kind"), normalise_date(meta.get("date")), 1 if source.default else 0))
+                 meta.get("kind"), normalise_date(meta.get("date")), 1 if source.default else 0, mhash))
             for ord_, (section, chunk) in enumerate(split_markdown(body)):
                 cur = con.execute("INSERT INTO chunks(doc_path, ord, title, section, text) VALUES (?,?,?,?,?)",
                                   (key, ord_, title, section, chunk))
@@ -463,6 +515,7 @@ def build_index(con: sqlite3.Connection, sources: list[Source], *,
                 pending = 0
                 if log:
                     log(f"{source.name}: {stats.added} files indexed")
+        claimed |= seen
         for gone in set(known) - seen:
             _delete_doc(con, gone)
             stats.removed += 1
@@ -536,8 +589,12 @@ def embed_missing(con: sqlite3.Connection, embedder, *, batch: int = 32, log=Non
         part = rows[i:i + batch]
         texts = [passage_text(r["title"], r["section"], r["text"]) for r in part]
         vectors = embedder.embed(texts, kind="passage")
-        con.executemany("INSERT OR REPLACE INTO vectors VALUES (?, ?)",
-                        [(r["id"], pack_vector(v)) for r, v in zip(part, vectors)])
+        # A build running meanwhile may have replaced a passage (and reused its id):
+        # store a vector only while its passage still holds the text it was made from.
+        con.executemany(
+            "INSERT OR REPLACE INTO vectors SELECT ?, ? WHERE EXISTS "
+            "(SELECT 1 FROM chunks WHERE id = ? AND text = ?)",
+            [(r["id"], pack_vector(v), r["id"], r["text"]) for r, v in zip(part, vectors)])
         done += len(part)
         if done % (batch * 20) < batch:
             con.commit()
@@ -555,6 +612,12 @@ def passage_text(title: str | None, section: str | None, text: str) -> str:
 
 class VectorTable:
     """All vectors in memory, with the per-row attributes searches filter on."""
+
+    @classmethod
+    def empty(cls) -> "VectorTable":
+        table = cls.__new__(cls)
+        table.ids, table.attrs, table.size, table._np, table.matrix = [], [], 0, None, []
+        return table
 
     def __init__(self, con: sqlite3.Connection):
         rows = con.execute(
@@ -619,6 +682,12 @@ def fts_query(query: str, operator: str = "OR") -> str | None:
     return f" {operator} ".join(terms) if terms else None
 
 
+def release_matches(release: str | None, wanted: str) -> bool:
+    """Whole version parts: "9.1" matches 9.1.0, 9.1.2 and 9.1-dev; "8.0.1" not 8.0.10."""
+    release, wanted = (release or "").lower(), wanted.lower()
+    return release == wanted or release.startswith(wanted + ".") or release.startswith(wanted + "-")
+
+
 def _filter_fn(product: str | None, release: str | None, kind: str | None):
     product = (product or "").lower()
     release = (release or "").lower()
@@ -628,11 +697,13 @@ def _filter_fn(product: str | None, release: str | None, kind: str | None):
         p, r, k, default = attrs
         if product and product not in p.lower():
             return False
-        if release and not r.lower().startswith(release):
+        if release and not release_matches(r, release):
             return False
         if kind and kind not in k.lower():
             return False
-        if not default and not (product or release):
+        # Sources kept out by default come in when a search names their release,
+        # or their product exactly ("lab", not "morpheus").
+        if not default and not (release or (product and product == p.lower())):
             return False
         return True
     return allowed
@@ -644,13 +715,17 @@ def _filter_sql(product: str | None, release: str | None, kind: str | None) -> t
         clauses.append("lower(d.product) LIKE ?")
         args.append(f"%{product.lower()}%")
     if release:
-        clauses.append("lower(d.release) LIKE ?")
-        args.append(f"{release.lower()}%")
+        clauses.append("(lower(d.release) = ? OR lower(d.release) LIKE ? OR lower(d.release) LIKE ?)")
+        args += [release.lower(), f"{release.lower()}.%", f"{release.lower()}-%"]
     if kind:
         clauses.append("lower(d.kind) LIKE ?")
         args.append(f"%{kind.lower()}%")
-    if not (product or release):
-        clauses.append("d.searched_by_default = 1")
+    if not release:
+        if product:
+            clauses.append("(d.searched_by_default = 1 OR lower(d.product) = ?)")
+            args.append(product.lower())
+        else:
+            clauses.append("d.searched_by_default = 1")
     return (" AND " + " AND ".join(clauses)) if clauses else "", args
 
 
@@ -670,9 +745,10 @@ def _family(text: str | None) -> str:
 
 def _version_matches(version: str, row) -> bool:
     """Does a passage belong to the release a question names ("9.1" or "9.1.2")?"""
-    if (row["release"] or "").startswith(version):
+    if release_matches(row["release"], version):
         return True
-    return version in (row["document"] or "") or version in (row["title"] or "")
+    pattern = re.compile(r"(?<![\d.])v?" + re.escape(version) + r"(?![\d]|\.\d)", re.I)
+    return bool(pattern.search(row["document"] or "") or pattern.search(row["title"] or ""))
 
 
 def snippet(text: str, query: str, width: int = 360) -> str:
@@ -694,43 +770,89 @@ def snippet(text: str, query: str, width: int = 360) -> str:
 
 
 class Library:
-    """Search access to one index file, with an optional query embedder."""
+    """Search access to one index file, with an optional query embedder.
+
+    Safe to share between threads: one lock serialises the queries. An indexer
+    may write to the file meanwhile; new passages show up on the next check
+    (at most once a minute), and a replaced file is reopened.
+    """
+
+    RECHECK_SECONDS = 60.0
 
     def __init__(self, index_path: str | os.PathLike, embedder=None):
         self.index_path = Path(index_path)
         self.embedder = embedder
+        self.note: str | None = None
+        self._lock = threading.RLock()
         self._con: sqlite3.Connection | None = None
+        self._file_id: tuple | None = None
+        self._checked_at = float("-inf")
         self._vectors: VectorTable | None = None
-        self._loaded_mtime: float | None = None
+        self._vector_stamp: tuple | None = None
+        self._vectors_checked_at = float("-inf")
+
+    def _file_identity(self) -> tuple | None:
+        try:
+            st = self.index_path.stat()
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
 
     @property
     def con(self) -> sqlite3.Connection:
-        mtime = self._index_mtime()
-        if self._con is None or mtime != self._loaded_mtime:
-            if self._con is not None:
-                self._con.close()
-            self._con = connect(self.index_path, readonly=True)
-            self._vectors = None
-            self._loaded_mtime = mtime
-        return self._con
-
-    def _index_mtime(self) -> float:
-        # The WAL file changes while the indexer writes; either one moving means new data.
-        times = []
-        for p in (self.index_path, Path(str(self.index_path) + "-wal")):
-            try:
-                times.append(p.stat().st_mtime)
-            except OSError:
-                pass
-        return max(times) if times else 0.0
+        with self._lock:
+            now = time.monotonic()
+            if self._con is not None and now - self._checked_at < self.RECHECK_SECONDS:
+                return self._con
+            self._checked_at = now
+            file_id = self._file_identity()
+            if self._con is None or file_id != self._file_id:
+                # A WAL reader sees new commits by itself; only a replaced file needs a
+                # new connection. The old one is not closed under a caller still using it.
+                self._con = connect(self.index_path, readonly=True)
+                self._file_id = file_id
+                self._vectors = None
+            return self._con
 
     def vectors(self) -> VectorTable:
-        con = self.con
-        if self._vectors is None:
-            self._vectors = VectorTable(con)
-        return self._vectors
+        with self._lock:
+            con = self.con
+            now = time.monotonic()
+            if self._vectors is not None and now - self._vectors_checked_at < self.RECHECK_SECONDS:
+                return self._vectors
+            self._vectors_checked_at = now
+            stored = con.execute("SELECT value FROM meta WHERE key = 'embedding_model'").fetchone()
+            model = getattr(self.embedder, "name", None)
+            if stored and model and stored[0] != model:
+                self.note = (f"search by meaning is off: the index was embedded with {stored[0]}, "
+                             f"this server embeds questions with {model}")
+                self._vectors = VectorTable.empty()
+                return self._vectors
+            stamp = tuple(con.execute("SELECT count(*), max(chunk_id) FROM vectors").fetchone())
+            if self._vectors is None or stamp != self._vector_stamp:
+                self._vectors = VectorTable(con)
+                self._vector_stamp = stamp
+            return self._vectors
 
-    def search(self, query: str, *, product: str | None = None, release: str | None = None,
+    def search(self, query: str, **kwargs) -> dict:
+        with self._lock:
+            result = self._search(query, **kwargs)
+        if self.note:
+            result["note"] = self.note
+        return result
+
+    def read(self, chunk_id: int, **kwargs) -> dict:
+        with self._lock:
+            return self._read(chunk_id, **kwargs)
+
+    def sources(self) -> dict:
+        with self._lock:
+            result = self._sources()
+        if self.note:
+            result["note"] = self.note
+        return result
+
+    def _search(self, query: str, *, product: str | None = None, release: str | None = None,
                kind: str | None = None, limit: int = 8) -> dict:
         limit = max(1, min(int(limit), 25))
         pool = max(50, limit * 6)
@@ -786,8 +908,13 @@ class Library:
         for cid, row in rows.items():
             named = bool(wanted) and any(_version_matches(v, row) for v in wanted)
             score = fused[cid] * (1.25 if named else 1.0)
-            family = (_family(row["document"]), _family(row["section"]))
-            rank = (named, release_key(row["release"]), row["date"] or "")
+            # A family is one topic in several releases: same product, document name,
+            # topic and section once version numbers are taken out.
+            family = (row["product"], _family(row["document"]), _family(row["title"]),
+                      _family(row["section"]))
+            # Within a family: the release the question names, then a release searched by
+            # default (current documentation before a development build), then the newest.
+            rank = (named, row["searched_by_default"], release_key(row["release"]), row["date"] or "")
             current = families.get(family)
             if current is None or rank > current[1]:
                 families[family] = (max(score, current[0]) if current else score, rank, cid)
@@ -826,7 +953,7 @@ class Library:
                 (("product", product), ("release", release), ("kind", kind)) if v},
                 "results": hits}
 
-    def read(self, chunk_id: int, *, neighbours: int = 1, max_chars: int = 16000) -> dict:
+    def _read(self, chunk_id: int, *, neighbours: int = 1, max_chars: int = 16000) -> dict:
         con = self.con
         row = con.execute("SELECT c.doc_path, c.ord FROM chunks c WHERE c.id = ?", (int(chunk_id),)).fetchone()
         if row is None:
@@ -858,7 +985,7 @@ class Library:
             "truncated": truncated, "text": body[:max_chars],
         }
 
-    def sources(self) -> dict:
+    def _sources(self) -> dict:
         con = self.con
         meta = {r["key"]: r["value"] for r in con.execute("SELECT key, value FROM meta")}
         out = []
