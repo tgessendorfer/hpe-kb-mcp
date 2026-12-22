@@ -111,6 +111,8 @@ there their was were will would should could not no yes if then than into about
 der die das ein eine einer eines und oder ist sind wie was wo wann warum wer mit
 für von zu im in am an auf aus bei den dem des ich du wir ihr sie es man kann
 können muss soll mein meine unser nicht kein keine gibt geht welche welcher
+sollte sollten sollen sein seine seiner wird werden wurde hat haben habe auch noch nur so um als
+bis nach vor über unter durch ohne dann denn doch schon sehr mehr viel einen einem dass ob bitte
 """.split())
 
 HEADING = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
@@ -139,6 +141,9 @@ class Source:
     default: bool = True
     product_map: dict[str, str] = field(default_factory=dict)
     kind_map: dict[str, str] = field(default_factory=dict)
+    # Markdown sources: a regular expression on the file's path below the root whose first
+    # group is the release, e.g. "\\.HTML\\.(\\d+\\.\\d+)_" for "Admin.VC.HTML.10.10_en_us/...".
+    release_pattern: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "Source":
@@ -359,13 +364,17 @@ def iter_source_files(source: Source) -> Iterator[DocFile]:
     if source.type == "markdown":
         if not source.root.is_dir():
             return
+        pattern = re.compile(source.release_pattern) if source.release_pattern else None
         for dirpath, dirnames, filenames in os.walk(source.root):
             dirnames[:] = sorted(d for d in dirnames if not d.startswith((".", "_")))
             for name in sorted(filenames):
                 path = Path(dirpath) / name
                 rel = path.relative_to(source.root).as_posix()
                 if _matches(rel, source.include) and not _matches(rel, source.exclude):
-                    yield DocFile(path, dict(base))
+                    meta = dict(base)
+                    if pattern and (m := pattern.search(rel)):
+                        meta["release"] = m.group(1)
+                    yield DocFile(path, meta)
     elif source.type == "hpesc":
         index_path = source.root / "index.json"
         if not index_path.is_file():

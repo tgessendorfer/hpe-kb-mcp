@@ -381,6 +381,18 @@ class Redaction(unittest.TestCase):
                          "[customer] and [customer], not acmewidgets")
 
 
+class ReleasePattern(unittest.TestCase):
+    def test_release_from_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Guide.HTML.10.10_en_us").mkdir()
+            (root / "Guide.HTML.10.10_en_us" / "g.md").write_text("# G\n\ntext")
+            (root / "plain.md").write_text("# P\n\ntext")
+            src = Source(name="s", root=root, release_pattern=r"\.HTML\.(\d+\.\d+)_", release="1.0")
+            got = {f.path.name: f.meta["release"] for f in docindex.iter_source_files(src)}
+            self.assertEqual(got, {"g.md": "10.10", "plain.md": "1.0"})
+
+
 class Versions(unittest.TestCase):
     def test_release_matches_whole_parts(self):
         self.assertTrue(docindex.release_matches("9.1.2", "9.1"))
