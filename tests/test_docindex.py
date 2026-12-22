@@ -289,6 +289,10 @@ class HpescSource(unittest.TestCase):
             write(root / "Gadgets" / "zz1_manual" / "tree" / "01-intro.md",
                   '---\ntitle: "Intro"\nurl: "https://support.example.com/zz1#intro"\n---\n# Intro\n\nGadgets hum.\n')
             write(root / "Gadgets" / "zz1_manual" / "zz1.md", "# whole document, not read\n")
+            write(root / "Gadgets" / "zz1_manual" / "tree" / "02-setup" / "00-setup.md",
+                  "# Setup\n\nGadgets need a nested chapter.\n")
+            write(root / "Gadgets" / "zz1_manual" / "tree" / "02-setup" / "01-cables.md",
+                  "# Cables\n\nUse the blue cable.\n")
             write(root / "Gadgets" / "zz2_notice" / "zz2.md", "# Notice\n\nGadget firmware 3.1.4 recalled.\n")
             index = {"documents": [
                 {"collection": "Gadgets", "docId": "zz1", "title": "Gadget Manual v3.1",
@@ -303,14 +307,17 @@ class HpescSource(unittest.TestCase):
             source = Source(name="hpesc", root=root, type="hpesc", product_map={"Gadgets": "gadget"})
             con = connect(root / "i.sqlite")
             stats = build_index(con, [source])
-            self.assertEqual(stats.added, 2)
+            self.assertEqual(stats.added, 4)
             rows = {r["doc_id"]: r for r in con.execute("SELECT * FROM docs")}
             self.assertEqual(rows["zz1"]["product"], "gadget")
             self.assertEqual(rows["zz1"]["kind"], "user-guide")
             self.assertEqual(rows["zz1"]["release"], "3.1")
             self.assertEqual(rows["zz1"]["document"], "Gadget Manual v3.1")
-            self.assertEqual(rows["zz1"]["url"], "https://support.example.com/zz1#intro")
+            intro = con.execute("SELECT url FROM docs WHERE path LIKE '%01-intro.md'").fetchone()
+            self.assertEqual(intro["url"], "https://support.example.com/zz1#intro")
             self.assertEqual(rows["zz2"]["kind"], "customer-notice")
+            paths = [r["path"] for r in con.execute("SELECT path FROM docs WHERE doc_id = 'zz1' ORDER BY path")]
+            self.assertEqual([Path(p).name for p in paths], ["01-intro.md", "00-setup.md", "01-cables.md"])
             con.close()
 
 

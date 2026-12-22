@@ -397,7 +397,9 @@ def iter_source_files(source: Source) -> Iterator[DocFile]:
             files: list[Path] = []
             if doc.get("tree_index"):
                 tree = (source.root / doc["tree_index"]).parent
-                files = sorted(p for p in tree.glob("*.md") if p.name != "index.md")
+                # Chapters are folders of topic files: read them all, in the order of their numbered names.
+                files = sorted((p for p in tree.rglob("*.md") if p.name != "index.md"),
+                               key=lambda p: p.relative_to(tree).parts)
             if not files and doc.get("single_md"):
                 files = [source.root / doc["single_md"]]
             for path in files:
