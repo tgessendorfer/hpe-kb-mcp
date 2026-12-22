@@ -33,7 +33,7 @@ import sys
 import threading
 from pathlib import Path
 
-from .docindex import Library
+from .docindex import Library, Redactor
 
 _lock = threading.Lock()
 _library: Library | None = None
@@ -55,17 +55,27 @@ def library() -> Library | None:
         if not path.is_file():
             _status = {"error": "no_library", "detail": f"Index file not found: {path}"}
             return None
-        embedder, note = None, None
+        embedder, note, raw = None, None, {}
         config_path = os.environ.get("HPE_DOCS_CONFIG")
         if config_path:
+            # A configured list of names to redact must load, or nothing is served.
+            try:
+                with open(os.path.expanduser(config_path), encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                redactor = Redactor.from_config(raw)
+            except (OSError, ValueError) as exc:
+                _status = {"error": "library_config",
+                           "detail": f"Library configuration unreadable: {type(exc).__name__}: {exc}"}
+                return None
             try:
                 from .embed import make_embedder
-                with open(os.path.expanduser(config_path), encoding="utf-8") as fh:
-                    embedder = make_embedder(json.load(fh).get("embedding"))
+                embedder = make_embedder(raw.get("embedding"))
             except Exception as exc:              # noqa: BLE001 - keyword search still works
                 note = f"search by meaning unavailable: {type(exc).__name__}: {exc}"
                 print(note, file=sys.stderr)
-        _library = Library(path, embedder=embedder)
+        else:
+            redactor = Redactor()
+        _library = Library(path, embedder=embedder, redactor=redactor)
         _status = {"note": note} if note else {}
         return _library
 

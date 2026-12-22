@@ -147,6 +147,16 @@ at roughly 10 passages a second. A search takes well under a second.
 configuration that points at private folders, out of public repositories and
 off public servers.
 
+### Names that must not come back
+
+Notes of your own can name customers or people. List them in the library configuration, inline
+(`"redact": ["Example Corp"]`) or in a local file (`"redact_terms_file": "~/.config/hpe-kb-mcp/redact.txt"`,
+one name per line, `#` for comments). They are replaced by `[customer]` (`redact_replacement` changes
+that) when the index is built, and again in every search result and passage the server returns, so
+an index built before a name was listed does not hand it out either. Changing the list re-reads every
+file on the next `build`; passages that come out the same keep their vectors. Keep the list out of any
+repository.
+
 ## Install and run
 
 Run it from a checkout:

@@ -332,6 +332,55 @@ class ConfigTests(unittest.TestCase):
                 LibraryConfig.load(path)
 
 
+class Redaction(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name) / "notes"
+        root.mkdir()
+        (root / "visit.md").write_text("# Visit at Acme Widgets\n\nAcme widgets asked about the gearbox. "
+                                       "Contact: Jane Roe.\n\n" + "Gearbox ratio notes. " * 20)
+        (root / "plain.md").write_text("# Plain\n\n" + "Nothing to hide about the flywheel. " * 20)
+        self.sources = [Source(name="notes", root=root, product="lab")]
+        self.index = Path(self.tmp.name) / "i.sqlite"
+        self.con = docindex.connect(self.index)
+
+    def tearDown(self):
+        self.con.close()
+        self.tmp.cleanup()
+
+    def test_names_never_reach_the_index_or_an_answer(self):
+        redact = docindex.Redactor(["Acme Widgets", "Jane Roe"])
+        build_index(self.con, self.sources, redactor=redact)
+        stored = " ".join(r[0] + (r[1] or "") for r in self.con.execute("SELECT text, title FROM chunks"))
+        self.assertNotIn("acme", stored.lower())
+        self.assertNotIn("Jane", stored)
+        self.assertIn("[customer]", stored)
+        hit = Library(self.index, redactor=redact).search("gearbox", product="lab")["results"][0]
+        self.assertNotIn("acme", json.dumps(hit).lower())
+
+    def test_output_is_redacted_for_an_index_built_without_the_list(self):
+        build_index(self.con, self.sources)
+        result = Library(self.index, redactor=docindex.Redactor(["Jane Roe"])).search("contact", product="lab")
+        self.assertNotIn("Jane Roe", json.dumps(result))
+
+    def test_new_list_rereads_but_keeps_unchanged_vectors(self):
+        build_index(self.con, self.sources)
+        embed_missing(self.con, FakeEmbedder())
+        plain_ids = {r[0] for r in self.con.execute(
+            "SELECT c.id FROM chunks c JOIN docs d ON d.path = c.doc_path WHERE d.path LIKE '%plain.md'")}
+        build_index(self.con, self.sources, redactor=docindex.Redactor(["Jane Roe"]))
+        kept = {r[0] for r in self.con.execute("SELECT chunk_id FROM vectors")}
+        self.assertTrue(plain_ids <= kept)
+        self.assertNotIn("Jane Roe", " ".join(r[0] for r in self.con.execute("SELECT text FROM chunks")))
+
+    def test_terms_file_and_comments(self):
+        f = Path(self.tmp.name) / "terms.txt"
+        f.write_text("# customers\nAcme Widgets\n\n")
+        redact = docindex.Redactor.from_config({"redact_terms_file": str(f), "redact": ["Jane Roe"]})
+        self.assertEqual(redact("Acme Widgets and jane roe, not acmewidgets"),
+                         "[customer] and [customer], not acmewidgets")
+
+
 class Versions(unittest.TestCase):
     def test_release_matches_whole_parts(self):
         self.assertTrue(docindex.release_matches("9.1.2", "9.1"))

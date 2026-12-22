@@ -153,11 +153,61 @@ class Source:
         return cls(**args)
 
 
+class Redactor:
+    """Replaces listed names (customers, people) wherever text leaves the files.
+
+    Terms match whole words, case-insensitively. The list lives in the local
+    configuration (``redact`` and/or ``redact_terms_file``, one term per line,
+    ``#`` starts a comment), never in the index or the repository.
+    """
+
+    def __init__(self, terms: Iterable[str] = (), replacement: str = "[customer]"):
+        clean = sorted({t.strip() for t in terms if t.strip() and not t.strip().startswith("#")},
+                       key=lambda t: (-len(t), t.lower()))
+        self.replacement = replacement
+        self.terms = clean
+        self.fingerprint = hashlib.sha1("\n".join(clean + [replacement]).encode()).hexdigest()[:16] \
+            if clean else ""
+        self._re = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(t) for t in clean) + r")(?!\w)",
+                              re.I) if clean else None
+
+    def __bool__(self) -> bool:
+        return self._re is not None
+
+    def __call__(self, text):
+        if self._re is None or not isinstance(text, str) or not text:
+            return text
+        return self._re.sub(self.replacement, text)
+
+    def scrub(self, value):
+        """The same value with every string in it redacted (dicts and lists too)."""
+        if self._re is None:
+            return value
+        if isinstance(value, str):
+            return self(value)
+        if isinstance(value, dict):
+            return {k: self.scrub(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.scrub(v) for v in value]
+        return value
+
+    @classmethod
+    def from_config(cls, raw: dict | None) -> "Redactor":
+        raw = raw or {}
+        terms = list(raw.get("redact") or [])
+        path = raw.get("redact_terms_file")
+        if path:
+            with open(os.path.expanduser(path), encoding="utf-8") as fh:
+                terms += fh.read().splitlines()
+        return cls(terms, raw.get("redact_replacement") or "[customer]")
+
+
 @dataclass
 class LibraryConfig:
     sources: list[Source]
     embedding: dict | None = None
     index: Path | None = None
+    redactor: Redactor = field(default_factory=Redactor)
 
     @classmethod
     def load(cls, path: str | os.PathLike) -> "LibraryConfig":
@@ -169,7 +219,8 @@ class LibraryConfig:
             raise ValueError("source names must be unique")
         index = raw.get("index")
         return cls(sources=sources, embedding=raw.get("embedding"),
-                   index=Path(os.path.expanduser(index)) if index else None)
+                   index=Path(os.path.expanduser(index)) if index else None,
+                   redactor=Redactor.from_config(raw))
 
 
 # --------------------------------------------------------------------------
@@ -436,8 +487,20 @@ def _meta_hash(source: Source, doc: DocFile) -> str:
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
+def _update_doc_meta(con, key: str, meta: dict, source: Source, mhash: str, redact: Redactor,
+                     st: os.stat_result | None = None) -> None:
+    con.execute(
+        "UPDATE docs SET doc_id=?, document=?, url=?, product=?, release=?, kind=?, date=?,"
+        " searched_by_default=?, meta_hash=? WHERE path=?",
+        (meta.get("doc_id"), redact(meta["document"]), meta.get("url"), meta.get("product"),
+         meta.get("release"), meta.get("kind"), normalise_date(meta.get("date")),
+         1 if source.default else 0, mhash, key))
+    if st is not None:
+        con.execute("UPDATE docs SET mtime=?, size=? WHERE path=?", (st.st_mtime, st.st_size, key))
+
+
 def build_index(con: sqlite3.Connection, sources: list[Source], *,
-                only: set[str] | None = None, log=None) -> BuildStats:
+                only: set[str] | None = None, log=None, redactor: Redactor | None = None) -> BuildStats:
     """Bring the index up to date with the sources.
 
     Unchanged files keep their passages and vectors. A file whose metadata
@@ -446,6 +509,11 @@ def build_index(con: sqlite3.Connection, sources: list[Source], *,
     A file found by two sources belongs to the first.
     """
     stats = BuildStats()
+    redact = redactor or Redactor()
+    stored = con.execute("SELECT value FROM meta WHERE key = 'redact_hash'").fetchone()
+    # A changed list of names to redact means every file is read again; passages whose
+    # text comes out the same keep their vectors.
+    reread = (stored[0] if stored else "") != redact.fingerprint
     claimed: set[str] = set()
     for source in sources:
         if only and source.name not in only:
@@ -469,7 +537,7 @@ def build_index(con: sqlite3.Connection, sources: list[Source], *,
                 continue
             mhash = _meta_hash(source, doc)
             old = known.get(key)
-            if old and (old[0], old[1]) == (st.st_mtime, st.st_size):
+            if old and (old[0], old[1]) == (st.st_mtime, st.st_size) and not reread:
                 if old[2] == mhash:
                     stats.unchanged += 1
                     continue
@@ -477,12 +545,7 @@ def build_index(con: sqlite3.Connection, sources: list[Source], *,
                 if doc.path.suffix.lower() in (".md", ".markdown"):
                     front, _ = parse_frontmatter(read_text(doc.path) or "")
                 meta, _ = _doc_meta(source, doc, front, old[3] or doc.path.stem)
-                con.execute(
-                    "UPDATE docs SET doc_id=?, document=?, url=?, product=?, release=?, kind=?, date=?,"
-                    " searched_by_default=?, meta_hash=? WHERE path=?",
-                    (meta.get("doc_id"), meta["document"], meta.get("url"), meta.get("product"),
-                     meta.get("release"), meta.get("kind"), normalise_date(meta.get("date")),
-                     1 if source.default else 0, mhash, key))
+                _update_doc_meta(con, key, meta, source, mhash, redact)
                 stats.updated += 1
                 continue
             text = read_text(doc.path)
@@ -493,7 +556,18 @@ def build_index(con: sqlite3.Connection, sources: list[Source], *,
                 stats.skipped += 1
                 continue
             front, body = parse_frontmatter(text)
+            body = redact(body)
             meta, title = _doc_meta(source, doc, front, _first_heading(body) or doc.path.stem)
+            title = redact(title)
+            meta["document"] = redact(meta["document"])
+            chunks = split_markdown(body)
+            if old:
+                stored_chunks = [(r[0], r[1], r[2]) for r in con.execute(
+                    "SELECT title, section, text FROM chunks WHERE doc_path = ? ORDER BY ord", (key,))]
+                if stored_chunks == [(title, sec, txt) for sec, txt in chunks]:
+                    _update_doc_meta(con, key, meta, source, mhash, redact, st)
+                    stats.unchanged += 1
+                    continue
             _delete_doc(con, key)
             con.execute(
                 "INSERT INTO docs(path, source, mtime, size, doc_id, document, title, url, product,"
@@ -502,7 +576,7 @@ def build_index(con: sqlite3.Connection, sources: list[Source], *,
                 (key, source.name, st.st_mtime, st.st_size, meta.get("doc_id"), meta["document"],
                  title, meta.get("url"), meta.get("product"), meta.get("release"),
                  meta.get("kind"), normalise_date(meta.get("date")), 1 if source.default else 0, mhash))
-            for ord_, (section, chunk) in enumerate(split_markdown(body)):
+            for ord_, (section, chunk) in enumerate(chunks):
                 cur = con.execute("INSERT INTO chunks(doc_path, ord, title, section, text) VALUES (?,?,?,?,?)",
                                   (key, ord_, title, section, chunk))
                 con.execute("INSERT INTO chunks_fts(rowid, title, section, text) VALUES (?,?,?,?)",
@@ -527,6 +601,7 @@ def build_index(con: sqlite3.Connection, sources: list[Source], *,
                 for (path,) in con.execute("SELECT path FROM docs WHERE source = ?", (name,)).fetchall():
                     _delete_doc(con, path)
                     stats.removed += 1
+    con.execute("INSERT OR REPLACE INTO meta VALUES ('redact_hash', ?)", (redact.fingerprint,))
     con.execute("INSERT OR REPLACE INTO meta VALUES ('built_at', ?)",
                 (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),))
     con.commit()
@@ -779,9 +854,12 @@ class Library:
 
     RECHECK_SECONDS = 60.0
 
-    def __init__(self, index_path: str | os.PathLike, embedder=None):
+    def __init__(self, index_path: str | os.PathLike, embedder=None, redactor: Redactor | None = None):
         self.index_path = Path(index_path)
         self.embedder = embedder
+        # Output is redacted too: an index built elsewhere, or before a name was listed,
+        # must not hand the name out.
+        self.redactor = redactor or Redactor()
         self.note: str | None = None
         self._lock = threading.RLock()
         self._con: sqlite3.Connection | None = None
@@ -836,14 +914,14 @@ class Library:
 
     def search(self, query: str, **kwargs) -> dict:
         with self._lock:
-            result = self._search(query, **kwargs)
+            result = self.redactor.scrub(self._search(query, **kwargs))
         if self.note:
             result["note"] = self.note
         return result
 
     def read(self, chunk_id: int, **kwargs) -> dict:
         with self._lock:
-            return self._read(chunk_id, **kwargs)
+            return self.redactor.scrub(self._read(chunk_id, **kwargs))
 
     def sources(self) -> dict:
         with self._lock:
@@ -1057,7 +1135,8 @@ def main(argv: list[str] | None = None) -> int:
                 sys.exit("build needs --config")
             con = connect(index)
             started = time.time()
-            stats = build_index(con, config.sources, only=set(args.source) if args.source else None, log=log)
+            stats = build_index(con, config.sources, only=set(args.source) if args.source else None, log=log,
+                                redactor=config.redactor)
             print(json.dumps({**stats.as_dict(), "seconds": round(time.time() - started, 1)}))
         else:
             con = connect(index)
