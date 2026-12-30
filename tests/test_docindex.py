@@ -229,6 +229,43 @@ class LibraryTests(unittest.TestCase):
         # Default-off sources stay out of vector results too.
         self.assertFalse(any(h["release"] == "5.0-dev" for h in lib.search("autoscaling")["results"]))
 
+    def test_hidden_source_does_not_exist_for_the_reader(self):
+        embedder = FakeEmbedder()
+        embed_missing(self.con, embedder)
+        everyone = Library(self.index, embedder=embedder)
+        secret = everyone.search("gearbox")["results"][0]["chunk_id"]
+        guest = Library(self.index, embedder=embedder, hide_sources=["notes", "it's-not-there"])
+        for question in ({}, {"product": "example-notes"}, {"kind": "field-notes"}):
+            for text in ("gearbox", "conveyor faster louder"):       # by keyword and by meaning
+                hits = guest.search(text, **question)["results"]
+                self.assertFalse(any(h["product"] == "example-notes" for h in hits))
+        self.assertEqual(guest.read(secret)["error"], "not_found")
+        summary, full = guest.sources(), everyone.sources()
+        self.assertEqual({s["source"] for s in summary["sources"]}, {"manual", "dev"})
+        self.assertLess(summary["passages"], full["passages"])
+        self.assertEqual(summary["passages"], summary["embedded_passages"])
+        self.assertTrue(guest.search("example.pool.forceDelete")["results"])
+
+    def test_hidden_source_stays_hidden_when_the_file_is_replaced(self):
+        guest = Library(self.index, hide_sources=["notes"])
+        guest.RECHECK_SECONDS = 0
+        self.assertEqual(guest.search("gearbox")["results"], [])
+        new = self.root / "new.sqlite"
+        con = connect(new)
+        build_index(con, self.sources)
+        con.execute("PRAGMA journal_mode=DELETE")
+        con.close()
+        os.replace(new, self.index)
+        self.assertEqual(guest.search("gearbox")["results"], [])
+        self.assertTrue(guest.search("example.pool.forceDelete")["results"])
+
+    def test_opt_in_source_needs_its_product(self):
+        embedder = FakeEmbedder()
+        embed_missing(self.con, embedder)
+        guest = Library(self.index, embedder=embedder, opt_in_sources=["notes"])
+        self.assertFalse(any(h["product"] == "example-notes" for h in guest.search("gearbox")["results"]))
+        self.assertTrue(guest.search("gearbox", product="example-notes")["results"])
+
     def test_new_model_reembeds_everything(self):
         embed_missing(self.con, FakeEmbedder())
         other = FakeEmbedder()

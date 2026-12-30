@@ -19,10 +19,12 @@ Configured by two environment variables:
 ``HPE_DOCS_INDEX``
     Path of the index file built with ``python -m hpe_kb_mcp.docindex build``.
 ``HPE_DOCS_CONFIG``
-    Optional: the library configuration the index was built from. Only its
-    ``embedding`` block is used here, to embed questions with the same model
-    as the passages. Without it, or without the ``vector`` extra installed,
-    search falls back to keywords and says so.
+    Optional: a library configuration. Its ``embedding`` block is used here, to
+    embed questions with the same model as the passages. Without it, or without
+    the ``vector`` extra installed, search falls back to keywords and says so.
+    ``hide_sources`` names sources this server never shows, ``opt_in_sources``
+    those it searches only when a question names their product, so one index can
+    serve several audiences.
 """
 
 from __future__ import annotations
@@ -40,6 +42,13 @@ _library: Library | None = None
 _status: dict = {}
 
 
+def _names(raw: dict, key: str) -> tuple[str, ...]:
+    value = raw.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise ValueError(f"{key} must be a list of source names")
+    return tuple(value)
+
+
 def library() -> Library | None:
     """The configured library, created on first use; ``None`` if there is none."""
     global _library, _status
@@ -55,14 +64,15 @@ def library() -> Library | None:
         if not path.is_file():
             _status = {"error": "no_library", "detail": f"Index file not found: {path}"}
             return None
-        embedder, note, raw = None, None, {}
+        embedder, note, hidden, opt_in = None, None, (), ()
         config_path = os.environ.get("HPE_DOCS_CONFIG")
         if config_path:
-            # A configured list of names to redact must load, or nothing is served.
+            # The lists of names to redact and sources to hide must load, or nothing is served.
             try:
                 with open(os.path.expanduser(config_path), encoding="utf-8") as fh:
                     raw = json.load(fh)
                 redactor = Redactor.from_config(raw)
+                hidden, opt_in = _names(raw, "hide_sources"), _names(raw, "opt_in_sources")
             except (OSError, ValueError) as exc:
                 _status = {"error": "library_config",
                            "detail": f"Library configuration unreadable: {type(exc).__name__}: {exc}"}
@@ -75,7 +85,8 @@ def library() -> Library | None:
                 print(note, file=sys.stderr)
         else:
             redactor = Redactor()
-        _library = Library(path, embedder=embedder, redactor=redactor)
+        _library = Library(path, embedder=embedder, redactor=redactor,
+                           hide_sources=hidden, opt_in_sources=opt_in)
         _status = {"note": note} if note else {}
         return _library
 

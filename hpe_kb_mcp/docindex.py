@@ -758,6 +758,8 @@ def passage_text(title: str | None, section: str | None, text: str) -> str:
 class VectorTable:
     """All vectors in memory, with the per-row attributes searches filter on."""
 
+    BLOCK = 16384
+
     @classmethod
     def empty(cls) -> "VectorTable":
         table = cls.__new__(cls)
@@ -765,33 +767,39 @@ class VectorTable:
         return table
 
     def __init__(self, con: sqlite3.Connection):
+        try:
+            import numpy as np
+        except ImportError:                          # small libraries and tests only
+            np = None
+        self._np = np
+        self.ids, self.attrs, self.matrix, shared = [], [], [], {}
+        # The vectors stay as stored (float16) and are read in blocks: a big library
+        # needs half the memory of float32, and no second copy while it loads.
         rows = con.execute(
             "SELECT v.chunk_id, v.vec, d.product, d.release, d.kind, d.searched_by_default "
             "FROM vectors v JOIN chunks c ON c.id = v.chunk_id JOIN docs d ON d.path = c.doc_path "
-            "ORDER BY v.chunk_id").fetchall()
-        self.ids = [r[0] for r in rows]
-        self.attrs = [(r[2] or "", r[3] or "", r[4] or "", r[5]) for r in rows]
-        self.size = len(rows)
-        try:
-            import numpy as np
-            self._np = np
-            if rows:
-                dim = len(rows[0][1]) // 2
-                self.matrix = np.frombuffer(b"".join(r[1] for r in rows), dtype=np.float16)\
-                    .reshape(len(rows), dim).astype(np.float32)
+            "ORDER BY v.chunk_id")
+        while block := rows.fetchmany(self.BLOCK):
+            self.ids += [r[0] for r in block]
+            for r in block:
+                attrs = (r[2] or "", r[3] or "", r[4] or "", r[5])
+                self.attrs.append(shared.setdefault(attrs, attrs))
+            if np is None:
+                self.matrix += [unpack_vector(r[1]) for r in block]
             else:
-                self.matrix = np.zeros((0, 0), dtype=np.float32)
-        except ImportError:                          # small libraries and tests only
-            self._np = None
-            self.matrix = [unpack_vector(r[1]) for r in rows]
+                self.matrix.append(np.frombuffer(b"".join(r[1] for r in block), dtype=np.float16)
+                                   .reshape(len(block), -1))
+        self.size = len(self.ids)
 
     def search(self, query_vec, allowed, top: int) -> list[tuple[int, float]]:
         if not self.size:
             return []
         if self._np is not None:
             np = self._np
-            scores = self.matrix @ np.asarray(query_vec, dtype=np.float32)
-            mask = np.fromiter((allowed(a) for a in self.attrs), dtype=bool, count=self.size)
+            query_vec = np.asarray(query_vec, dtype=np.float32)
+            scores = np.concatenate([block.astype(np.float32) @ query_vec for block in self.matrix])
+            verdict = {a: allowed(a) for a in set(self.attrs)}
+            mask = np.fromiter((verdict[a] for a in self.attrs), dtype=bool, count=self.size)
             scores = np.where(mask, scores, -np.inf)
             k = min(top, int(mask.sum()))
             if k <= 0:
@@ -924,8 +932,13 @@ class Library:
 
     RECHECK_SECONDS = 60.0
 
-    def __init__(self, index_path: str | os.PathLike, embedder=None, redactor: Redactor | None = None):
+    def __init__(self, index_path: str | os.PathLike, embedder=None, redactor: Redactor | None = None,
+                 hide_sources: Iterable[str] = (), opt_in_sources: Iterable[str] = ()):
         self.index_path = Path(index_path)
+        # One index can serve several audiences: a hidden source does not exist for this
+        # reader; an opt-in source is searched only when the question names its product.
+        self.hide_sources = tuple(hide_sources)
+        self.opt_in_sources = tuple(opt_in_sources)
         self.embedder = embedder
         # Output is redacted too: an index built elsewhere, or before a name was listed,
         # must not hand the name out.
@@ -957,10 +970,26 @@ class Library:
             if self._con is None or file_id != self._file_id:
                 # A WAL reader sees new commits by itself; only a replaced file needs a
                 # new connection. The old one is not closed under a caller still using it.
-                self._con = connect(self.index_path, readonly=True)
+                con = connect(self.index_path, readonly=True)
+                self._restrict(con)
+                self._con = con
                 self._file_id = file_id
                 self._vectors = None
             return self._con
+
+    def _restrict(self, con: sqlite3.Connection) -> None:
+        """Put a view named ``docs`` in front of the table, so that every query of this
+        connection sees only what this reader may see."""
+        if not (self.hide_sources or self.opt_in_sources):
+            return
+
+        def names(sources):
+            return ", ".join("'" + s.replace("'", "''") + "'" for s in sources)
+        columns = [r[1] for r in con.execute("PRAGMA main.table_info(docs)")]
+        shown = [f"CASE WHEN source IN ({names(self.opt_in_sources)}) THEN 0 ELSE {c} END AS {c}"
+                 if c == "searched_by_default" else c for c in columns]
+        con.execute(f"CREATE TEMP VIEW docs AS SELECT {', '.join(shown)} FROM main.docs "
+                    f"WHERE source NOT IN ({names(self.hide_sources)})")
 
     def vectors(self) -> VectorTable:
         with self._lock:
@@ -1107,6 +1136,8 @@ class Library:
         if row is None:
             return {"error": "not_found", "detail": f"no passage with chunk_id {chunk_id}"}
         doc = con.execute("SELECT * FROM docs WHERE path = ?", (row["doc_path"],)).fetchone()
+        if doc is None:                              # hidden from this reader: same answer as for no passage
+            return {"error": "not_found", "detail": f"no passage with chunk_id {chunk_id}"}
         n = max(0, min(int(neighbours), 10))
         parts = con.execute(
             "SELECT id, ord, section, text FROM chunks WHERE doc_path = ? AND ord BETWEEN ? AND ? "
@@ -1150,8 +1181,9 @@ class Library:
             out.append({"source": r["source"], "product": r["product"], "documents": r["docs"],
                         "releases": releases, "kinds": kinds, "newest": r["newest"],
                         "searched_by_default": bool(r["by_default"])})
-        chunks = con.execute("SELECT count(*) FROM chunks").fetchone()[0]
-        vectors = con.execute("SELECT count(*) FROM vectors").fetchone()[0]
+        chunks = con.execute("SELECT count(*) FROM chunks c JOIN docs d ON d.path = c.doc_path").fetchone()[0]
+        vectors = con.execute("SELECT count(*) FROM vectors v JOIN chunks c ON c.id = v.chunk_id "
+                              "JOIN docs d ON d.path = c.doc_path").fetchone()[0]
         return {"built_at": meta.get("built_at"), "passages": chunks, "embedded_passages": vectors,
                 "embedding_model": meta.get("embedding_model"),
                 "search_mode": "hybrid" if (vectors and self.embedder) else "keyword",

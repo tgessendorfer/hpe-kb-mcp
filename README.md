@@ -115,8 +115,15 @@ python -m hpe_kb_mcp.docindex --config ~/hpe-docs.json search "VLAN trunk on HVM
 ```
 
 Then start the server with `HPE_DOCS_INDEX=<index file>` and, for search by
-meaning, `HPE_DOCS_CONFIG=<the same configuration>` (the server reads only its
-`embedding` block, to embed questions with the passages' model).
+meaning, `HPE_DOCS_CONFIG=<the same configuration>` (the server reads its
+`embedding` block, to embed questions with the passages' model, and the
+redaction settings).
+
+**One index, several audiences.** Give a server its own configuration with
+`"hide_sources": ["notes-internal"]` and those sources do not exist for its
+users: not in search, not by `chunk_id`, not in the list of sources.
+`"opt_in_sources": ["lab"]` keeps a source out of searches unless the search
+names its product. A list that cannot be read stops the server's library.
 
 **Sources.** Each source is a folder and the metadata its documents share:
 `product`, `release`, `kind`, `include`/`exclude` globs. Front matter in a
