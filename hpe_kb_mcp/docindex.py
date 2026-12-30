@@ -158,35 +158,87 @@ class Source:
         return cls(**args)
 
 
+_CODE = r"(?:US\$|USD|EUR|GBP|CHF|[€£])"
+_NUM = r"\d(?:[\d.,']*\d)?(?:\s?(?:[kKmMB]|bn|million|billion)\b)?"
+_RANGE = r"(?:\s?(?:-|–|to)\s?[$€£]?" + _NUM + r")?"
+AMOUNT = re.compile(
+    r"(?<!\w)" + _CODE + r"\s?" + _NUM + _RANGE                      # USD 1,234   €11.00
+    # A dollar sign needs two digits, or a unit behind one: "$1" alone is a shell argument, "$6$..." a password hash.
+    + r"|(?<![\w$\\])\$\s?(?:(?=\d[\d.,']*\d(?![\w$])|\d[\d.,']*\s?(?:[kKmMB]|bn|million|billion)\b)|(?=\d\s?(?:/|per\b)))"
+    + _NUM + _RANGE
+    + r"|(?<![\w.,$])" + _NUM + _RANGE + r"\s?(?:US\$|USD|EUR|GBP|CHF|€|£)(?!\w)"            # 1.234 EUR
+    # Behind the number, "$" may be a shell prompt: it counts at the end of a cell, a phrase or a line.
+    + r"|(?<![\w.,$-])" + _NUM + _RANGE + r"(?:\$(?![\w{(])|\s\$(?=\s*(?:[|,;)]|\n|\Z)))")
+# "list price: 12,345.00": the currency is missing, the word before the number says what it is.
+PRICE_WORD = re.compile(r"((?:list|reference|net|unit|street)\s?prices?\b[^\n\d]{0,30})(?<![\w.])" + _NUM + _RANGE, re.I)
+AMOUNT_REPLACEMENT = "[amount removed]"
+# "\\$2,222": Markdown writers escape the dollar sign.
+ESCAPED_AMOUNT = re.compile(r"\\\$\s?\d[\d.,']*\d(?![\w\\])")
+# "USD $ <line break> 5678 per socket": PDF text puts the number on the next line. And any larger number "per socket".
+SPLIT_AMOUNT = re.compile(r"(?<!\w)(?:US\$|USD|EUR|GBP|CHF)\s*[$€£]?\s{1,120}" + _NUM + r"|(?<![\w.,/-])\d[\d.,]*\d\d(?=\s+(?:per|a)[ /-](?:CPU[ -])?socket\b)")
+# A line about prices often names more sums without a currency ("Enterprise 5,678, Essentials 321", "44.25 + 32.75").
+# Counts and sizes in the same line stay ("3,000+ integrations", "0.25 GB").
+PRICE_LINE = re.compile(r"\bprices?\b|\bpricing\b|\b(?:per|a)[ /-]socket\b|/\s?socket\b|" + re.escape(AMOUNT_REPLACEMENT), re.I)
+_NOT_A_SUM = r"(?!\w|\.\d|\+(?!\s?\d)|\s?(?:%|[KMGT]i?B\b|(?:sockets?|cores?|VMs?|hosts?|days?|integrations|searches|line items)\b))"
+BARE_SUM = re.compile(r"(?<![\w.,/-])(?:\d{1,3}(?:,\d{3})+(?:\.\d\d)?|\d{1,3}(?:\.\d{3})+,\d\d)" + _NOT_A_SUM)
+# Only next to a sum that was taken out: decimals ("24.99", not the releases "24.04" and "24.10" or a day "05.10.").
+BARE_DECIMAL = re.compile(r"(?<![\w.,/-])(?!2\d\.(?:04|10)\b|[0-3]\d\.(?:0\d|1[0-2])\.|0\.00\b)\d{1,4}\.\d\d" + _NOT_A_SUM)
+BARE_HUNDREDS = re.compile(r"(\b(?:VME|Essentials|Advanced|Enterprise|Standard)\s)[1-9]\d\d" + _NOT_A_SUM + r"(?![,-]\d)")
+
+
 class Redactor:
     """Replaces listed names (customers, people) wherever text leaves the files.
 
     Terms match whole words, case-insensitively. The list lives in the local
     configuration (``redact`` and/or ``redact_terms_file``, one term per line,
     ``#`` starts a comment), never in the index or the repository.
+    ``redact_amounts`` also takes out sums of money.
     """
 
-    def __init__(self, terms: Iterable[str] = (), replacement: str = "[customer]"):
+    def __init__(self, terms: Iterable[str] = (), replacement: str = "[customer]", amounts: bool = False):
         clean = sorted({t.strip() for t in terms if t.strip() and not t.strip().startswith("#")},
                        key=lambda t: (-len(t), t.lower()))
         self.replacement = replacement
         self.terms = clean
-        self.fingerprint = hashlib.sha1("\n".join(clean + [replacement]).encode()).hexdigest()[:16] \
-            if clean else ""
+        self.amounts = amounts
+        rules = clean + [replacement] if clean else []
+        if amounts:
+            rules += [p.pattern for p in (AMOUNT, PRICE_WORD, ESCAPED_AMOUNT, SPLIT_AMOUNT, PRICE_LINE, BARE_SUM, BARE_DECIMAL,
+                                          BARE_HUNDREDS)] + [AMOUNT_REPLACEMENT]
+        self.fingerprint = hashlib.sha1("\n".join(rules).encode()).hexdigest()[:16] if rules else ""
         self._re = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(t) for t in clean) + r")(?!\w)",
                               re.I) if clean else None
 
     def __bool__(self) -> bool:
-        return self._re is not None
+        return self._re is not None or self.amounts
 
     def __call__(self, text):
-        if self._re is None or not isinstance(text, str) or not text:
+        if not self or not isinstance(text, str) or not text:
             return text
-        return self._re.sub(self.replacement, text)
+        if self._re is not None:
+            text = self._re.sub(self.replacement, text)
+        if self.amounts:
+            text = AMOUNT.sub(AMOUNT_REPLACEMENT, text)
+            text = ESCAPED_AMOUNT.sub(AMOUNT_REPLACEMENT, text)
+            text = SPLIT_AMOUNT.sub(AMOUNT_REPLACEMENT, text)
+            text = PRICE_WORD.sub(lambda m: m.group(1) + AMOUNT_REPLACEMENT, text)
+            if PRICE_LINE.search(text):
+                text = "\n".join(map(self._price_line, text.split("\n")))
+        return text
+
+    @staticmethod
+    def _price_line(line: str) -> str:
+        if not PRICE_LINE.search(line):
+            return line
+        line = BARE_SUM.sub(AMOUNT_REPLACEMENT, line)
+        if AMOUNT_REPLACEMENT in line:
+            line = BARE_DECIMAL.sub(AMOUNT_REPLACEMENT, line)
+            line = BARE_HUNDREDS.sub(lambda m: m.group(1) + AMOUNT_REPLACEMENT, line)
+        return line
 
     def scrub(self, value):
         """The same value with every string in it redacted (dicts and lists too)."""
-        if self._re is None:
+        if not self:
             return value
         if isinstance(value, str):
             return self(value)
@@ -204,7 +256,7 @@ class Redactor:
         if path:
             with open(os.path.expanduser(path), encoding="utf-8") as fh:
                 terms += fh.read().splitlines()
-        return cls(terms, raw.get("redact_replacement") or "[customer]")
+        return cls(terms, raw.get("redact_replacement") or "[customer]", bool(raw.get("redact_amounts")))
 
 
 @dataclass
@@ -579,6 +631,10 @@ def build_index(con: sqlite3.Connection, sources: list[Source], *,
                     _update_doc_meta(con, key, meta, source, mhash, redact, st)
                     stats.unchanged += 1
                     continue
+            # Passages of a changed file that read the same as before keep their vectors.
+            vectors = {(r[0], r[1], r[2]): r[3] for r in con.execute(
+                "SELECT c.title, c.section, c.text, v.vec FROM chunks c JOIN vectors v ON v.chunk_id = c.id"
+                " WHERE c.doc_path = ?", (key,))} if old else {}
             _delete_doc(con, key)
             con.execute(
                 "INSERT INTO docs(path, source, mtime, size, doc_id, document, title, url, product,"
@@ -592,6 +648,9 @@ def build_index(con: sqlite3.Connection, sources: list[Source], *,
                                   (key, ord_, title, section, chunk))
                 con.execute("INSERT INTO chunks_fts(rowid, title, section, text) VALUES (?,?,?,?)",
                             (cur.lastrowid, title, section, chunk))
+                if (title, section, chunk) in vectors:
+                    con.execute("INSERT OR REPLACE INTO vectors VALUES (?, ?)",
+                                (cur.lastrowid, vectors[(title, section, chunk)]))
                 stats.chunks += 1
             stats.added += 1
             pending += 1

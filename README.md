@@ -157,6 +157,10 @@ an index built before a name was listed does not hand it out either. Changing th
 file on the next `build`; passages that come out the same keep their vectors. Keep the list out of any
 repository.
 
+`"redact_amounts": true` takes sums of money out the same way (`USD 1,234`, `$2,222/year`, `11.00 EUR`, a
+number behind "list price"); they become `[amount removed]`. A price column without a currency sign is not
+recognised: leave such a file out with `exclude`.
+
 ## Install and run
 
 Run it from a checkout:

@@ -380,12 +380,51 @@ class Redaction(unittest.TestCase):
         self.assertTrue(plain_ids <= kept)
         self.assertNotIn("Jane Roe", " ".join(r[0] for r in self.con.execute("SELECT text FROM chunks")))
 
+    def test_changed_file_keeps_vectors_of_unchanged_passages(self):
+        doc = self.sources[0].root / "long.md"
+        doc.write_text("# Long\n\n## One\n\n" + "The first part. " * 60 + "\n\n## Two\n\n" + "It costs USD 500. " * 60)
+        build_index(self.con, self.sources)
+        embed_missing(self.con, FakeEmbedder())
+        build_index(self.con, self.sources, redactor=docindex.Redactor(amounts=True))
+        rows = self.con.execute("SELECT c.text, v.chunk_id FROM chunks c LEFT JOIN vectors v ON v.chunk_id = c.id"
+                                " WHERE c.doc_path = ?", (str(doc),)).fetchall()
+        self.assertTrue(any(r[1] for r in rows))
+        for text, vector in rows:
+            self.assertEqual(vector is None, docindex.AMOUNT_REPLACEMENT in text)
+
     def test_terms_file_and_comments(self):
         f = Path(self.tmp.name) / "terms.txt"
         f.write_text("# customers\nAcme Widgets\n\n")
         redact = docindex.Redactor.from_config({"redact_terms_file": str(f), "redact": ["Jane Roe"]})
         self.assertEqual(redact("Acme Widgets and jane roe, not acmewidgets"),
                          "[customer] and [customer], not acmewidgets")
+
+
+    def test_amounts_of_money(self):
+        redact = docindex.Redactor.from_config({"redact_amounts": True})
+        gone = docindex.AMOUNT_REPLACEMENT
+        for text in ("USD 1,234", "$2,222", "$ 100K", "US$ 250", "11.00 EUR", "12.34 €", "€8", "GBP 12", "7700 $", "42$",
+                     "$100-150", "$200–2,000", "$1.5M", "$1B", "1,234.00 USD", "$0.12", "$1.2 million"):
+            self.assertEqual(redact(f"it is {text}, here"), f"it is {gone}, here", text)
+        self.assertEqual(redact("$9/month"), f"{gone}/month")
+        self.assertEqual(redact("$2,222/socket/year list"), f"{gone}/socket/year list")
+        self.assertEqual(redact("list price 12,345.00 today"), f"list price {gone} today")
+        for text in ("10 Gbps NICs", 'echo "$1" "$2"', "awk '{print $3}'", "costs ${PRICE}", "9.1.2 on 3 sockets",
+                     "port 8443, 1,024 MB", "EUROPE 2026", r"s/(\d+)/\$1/", "price per socket for 3 years", "passwd $6$rounds=656000$abc", 'ID is "$24f67856-f050"',
+                     "bash-5.1$ virsh list", "vault-0 8200 $ kubectl exec"):
+            self.assertEqual(redact(text), text)
+        # Sums without a currency count only in a line about prices; counts, sizes, dates and releases stay.
+        self.assertEqual(redact(r"is \$2,222 per year"), f"is {gone} per year")
+        self.assertEqual(redact("Enterprise 5,678 per socket, 3,000+ integrations"), f"Enterprise {gone} per socket, 3,000+ integrations")
+        self.assertEqual(redact("$2,345 list (part one 1,234 + part two 1,111; once)"), f"{gone} list (part one {gone} + part two {gone}; once)")
+        self.assertEqual(redact("$1,234, Enterprise 5,678, VME 321"), f"{gone}, Enterprise {gone}, VME {gone}")
+        self.assertEqual(redact("$77.00 = 44.25 + 32.75, Ubuntu 24.04, 05.10. at 0.25 GB"),
+                         f"{gone} = {gone} + {gone}, Ubuntu 24.04, 05.10. at 0.25 GB")
+        self.assertEqual(redact("the price is USD $\n        5678 per socket per year"), f"the price is {gone} per socket per year")
+        self.assertEqual(redact("64 cores per socket, 2 per socket"), "64 cores per socket, 2 per socket")
+        self.assertEqual(redact("5,000 files\nprice list"), "5,000 files\nprice list")
+        self.assertNotEqual(redact.fingerprint, "")
+        self.assertFalse(docindex.Redactor())
 
 
 class ReleasePattern(unittest.TestCase):
